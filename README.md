@@ -16,11 +16,13 @@ Times can be given as `90`, `1:30`, `01:02:03` or `1h2m3s`.
 
 ## Install
 
-Requirements: Python 3.10+, [uv](https://docs.astral.sh/uv/), and `ffmpeg` for `transcribe` and `screenshots`:
+Requirements: Python 3.10+, [uv](https://docs.astral.sh/uv/), `ffmpeg` for `transcribe` and `screenshots`, and a JavaScript runtime ([Deno](https://deno.com/) or Node 22+):
 
 ```bash
 sudo apt install ffmpeg
 ```
+
+Since yt-dlp 2025.11, YouTube can only be read with an external JavaScript runtime that solves YouTube's JS challenges ([announcement](https://github.com/yt-dlp/yt-dlp/issues/15012)). Without one, `video_info`, `transcribe` and `screenshots` lose formats or fail. The server enables Deno and Node, so having either on `PATH` is enough.
 
 ```bash
 git clone https://github.com/zoukkis/youtube-listen-mcp
@@ -92,6 +94,24 @@ Or combine speech and visuals: *"In https://youtu.be/…, transcribe 19:12–21:
 | `WHISPER_MODEL` | `small` | `tiny` / `base` / `small` / `medium` / `large-v3` |
 | `WHISPER_DEVICE` | `auto` | `cuda` or `cpu` |
 | `WHISPER_COMPUTE_TYPE` | `default` | `float16` on modern NVIDIA cards; `int8` or `float32` on Pascal (e.g. Tesla P40) or CPU |
+| `YT_JS_RUNTIMES` | `deno,node` | JavaScript runtimes yt-dlp may use; also `quickjs`, `bun` |
+| `YT_LISTEN_CACHE` | `~/.cache/youtube-listen-mcp` | Where `transcribe` results are cached; `off` to disable |
+
+## How it behaves under load
+
+- **Whisper models are loaded once** and kept in memory, so only the first `transcribe` call pays the load time.
+- **One transcription at a time.** Tools run on worker threads, so two `transcribe` calls can arrive together. They share the model and GPU memory, so they run one after the other instead of competing for VRAM.
+- **Transcripts are cached on disk**, keyed by video, time slot, model and language. Asking for the same slot again returns at once without downloading anything. Captions (`get_transcript`) are not cached: they are cheap to fetch.
+- **All tools are marked read-only** (MCP tool annotations), so clients can run them without confirmation prompts.
+
+## Development
+
+```bash
+uv sync --extra whisper --group dev
+uv run pytest
+```
+
+The tests cover parsing, caching and tool registration, and never touch the network.
 
 ## Notes
 
