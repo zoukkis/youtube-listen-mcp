@@ -10,17 +10,24 @@ Tools:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Optional
 
 from mcp.server.mcpserver import Image, MCPServer
+from mcp.types import ToolAnnotations
 
 MAX_SCREENSHOTS = 10
+
+# Every tool only reads from YouTube: nothing is changed, and calls are safe to repeat.
+READ_ONLY = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=True)
 
 mcp = MCPServer("youtube-listen")
 
@@ -85,6 +92,98 @@ def _lines(segments, start: Optional[float], end: Optional[float]) -> str:
     return "\n".join(out)
 
 
+def ydl_opts(**extra) -> dict:
+    """Options shared by every yt-dlp call.
+
+    Since yt-dlp 2025.11 YouTube needs an external JavaScript runtime to solve its
+    JS challenges; without one, formats go missing or extraction fails. yt-dlp only
+    enables Deno by default, so also allow Node (often already installed).
+    Override with YT_JS_RUNTIMES, e.g. "deno" or "node,quickjs".
+    """
+    names = os.environ.get("YT_JS_RUNTIMES", "deno,node")
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "js_runtimes": {n.strip(): {} for n in names.split(",") if n.strip()},
+    }
+    opts.update(extra)
+    return opts
+
+
+# --------------------------------------------------------------------------- #
+# Transcript cache
+#
+# Whisper transcription is the expensive call (download + GPU minutes), and an
+# assistant often asks for the same slot twice in one conversation. Results are
+# stored on disk, keyed by everything that changes the output.
+# --------------------------------------------------------------------------- #
+
+
+def cache_dir() -> Optional[Path]:
+    """$YT_LISTEN_CACHE, else ~/.cache/youtube-listen-mcp. Set it to "off" to disable."""
+    raw = os.environ.get("YT_LISTEN_CACHE")
+    if raw and raw.lower() in ("off", "0", "false", "none"):
+        return None
+    if raw:
+        return Path(raw).expanduser()
+    base = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    return Path(base) / "youtube-listen-mcp"
+
+
+def cache_key(vid: str, start: Optional[float], end: Optional[float],
+              model: str, language: Optional[str]) -> str:
+    raw = json.dumps([vid, start, end, model, language or ""])
+    return hashlib.sha256(raw.encode()).hexdigest()[:32]
+
+
+def cache_get(key: str) -> Optional[dict]:
+    d = cache_dir()
+    if d is None:
+        return None
+    f = d / f"{key}.json"
+    try:
+        return json.loads(f.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def cache_put(key: str, value: dict) -> None:
+    d = cache_dir()
+    if d is None:
+        return
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        tmp = d / f"{key}.json.tmp"
+        tmp.write_text(json.dumps(value))
+        tmp.replace(d / f"{key}.json")  # atomic: a crash never leaves half a file
+    except OSError as exc:
+        print(f"transcript cache write failed: {exc}", file=sys.stderr)
+
+
+# --------------------------------------------------------------------------- #
+# Whisper model reuse
+#
+# Sync tools run on worker threads, so two transcribe calls can arrive at once.
+# Loading a model takes seconds to minutes and several GB of (V)RAM, so models
+# are loaded once and kept, and transcription runs one call at a time.
+# --------------------------------------------------------------------------- #
+
+_models: dict[tuple[str, str, str], object] = {}
+_models_lock = threading.Lock()
+_gpu_lock = threading.Lock()
+
+
+def whisper_model(name: str, device: str, compute: str):
+    key = (name, device, compute)
+    with _models_lock:
+        if key not in _models:
+            from faster_whisper import WhisperModel
+
+            print(f"Loading Whisper {name} ({device}, {compute})…", file=sys.stderr)
+            _models[key] = WhisperModel(name, device=device, compute_type=compute)
+        return _models[key]
+
+
 _cuda_preloaded = False
 
 
@@ -125,7 +224,7 @@ def _preload_cuda_libs() -> None:
 # --------------------------------------------------------------------------- #
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def video_info(url: str) -> str:
     """Get a YouTube video's title, channel, duration and chapter list.
 
@@ -133,8 +232,7 @@ def video_info(url: str) -> str:
     """
     import yt_dlp
 
-    opts = {"quiet": True, "no_warnings": True, "skip_download": True}
-    with yt_dlp.YoutubeDL(opts) as ydl:
+    with yt_dlp.YoutubeDL(ydl_opts(skip_download=True)) as ydl:
         info = ydl.extract_info(url, download=False)
 
     lines = [
@@ -150,7 +248,7 @@ def video_info(url: str) -> str:
     return "\n".join(lines)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def list_transcripts(url: str) -> str:
     """List the caption tracks (languages, manual vs auto-generated) a video has."""
     from youtube_transcript_api import YouTubeTranscriptApi
@@ -164,7 +262,7 @@ def list_transcripts(url: str) -> str:
     return "\n".join(rows) or "No transcripts available."
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_transcript(
     url: str,
     start: Optional[str] = None,
@@ -193,7 +291,7 @@ def get_transcript(
     return f"{header}\n{text}" if text else "No captions in that time range."
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def transcribe(
     url: str,
     start: Optional[str] = None,
@@ -205,6 +303,7 @@ def transcribe(
 
     Slower than `get_transcript` but works when there are no captions and is
     usually more accurate. Pass start/end to download only that slice.
+    Results are cached, so asking for the same slice again is instant.
 
     Args:
         url: YouTube URL or video ID.
@@ -214,26 +313,25 @@ def transcribe(
                Defaults to $WHISPER_MODEL or "small".
         language: Optional language code, e.g. "en", "fi". Auto-detect if empty.
     """
-    _preload_cuda_libs()
-    import yt_dlp
-    from yt_dlp.utils import download_range_func
-    from faster_whisper import WhisperModel
-
     s, e = parse_time(start), parse_time(end)
     model_name = model or os.environ.get("WHISPER_MODEL", "small")
     device = os.environ.get("WHISPER_DEVICE", "auto")
     compute = os.environ.get("WHISPER_COMPUTE_TYPE", "default")
 
+    key = cache_key(video_id(url), s, e, model_name, language)
+    if (hit := cache_get(key)) is not None:
+        return hit["text"]
+
+    _preload_cuda_libs()
+    import yt_dlp
+    from yt_dlp.utils import download_range_func
+
     with tempfile.TemporaryDirectory() as tmp:
-        opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "format": "bestaudio/best",
-            "outtmpl": str(Path(tmp) / "audio.%(ext)s"),
-            "postprocessors": [
-                {"key": "FFmpegExtractAudio", "preferredcodec": "mp3"}
-            ],
-        }
+        opts = ydl_opts(
+            format="bestaudio/best",
+            outtmpl=str(Path(tmp) / "audio.%(ext)s"),
+            postprocessors=[{"key": "FFmpegExtractAudio", "preferredcodec": "mp3"}],
+        )
         if s is not None or e is not None:
             opts["download_ranges"] = download_range_func(
                 None, [(s or 0, e or float("inf"))]
@@ -244,18 +342,21 @@ def transcribe(
             ydl.download([url])
 
         audio = next(Path(tmp).glob("audio.*"))
-        print(f"Transcribing {audio.name} with {model_name}…", file=sys.stderr)
-        wm = WhisperModel(model_name, device=device, compute_type=compute)
-        segments, info = wm.transcribe(str(audio), language=language, vad_filter=True)
-
-        offset = s or 0.0  # keep timestamps relative to the full video
-        segs = [(seg.start + offset, seg.end + offset, seg.text) for seg in segments]
+        wm = whisper_model(model_name, device, compute)
+        with _gpu_lock:  # one transcription at a time: they share the model and (V)RAM
+            print(f"Transcribing {audio.name} with {model_name}…", file=sys.stderr)
+            segments, info = wm.transcribe(str(audio), language=language, vad_filter=True)
+            offset = s or 0.0  # keep timestamps relative to the full video
+            # segments is lazy: decoding happens here, so keep it inside the lock
+            segs = [(seg.start + offset, seg.end + offset, seg.text) for seg in segments]
 
     text = _lines(segs, None, None)
-    return f"Whisper {model_name} ({info.language})\n{text}" if text else "No speech detected."
+    result = f"Whisper {model_name} ({info.language})\n{text}" if text else "No speech detected."
+    cache_put(key, {"text": result})
+    return result
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def screenshots(url: str, times: list[str], max_height: int = 720):
     """Grab still frames from a YouTube video at the given timestamps.
 
@@ -277,14 +378,12 @@ def screenshots(url: str, times: list[str], max_height: int = 720):
     points = [(t, parse_time(t)) for t in times]
 
     h = int(max_height)
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
+    opts = ydl_opts(
+        skip_download=True,
         # A single video-only stream so there is one URL ffmpeg can seek in.
-        "format": f"bestvideo[height<={h}][ext=mp4]/bestvideo[height<={h}]"
-                  f"/best[height<={h}]/best",
-    }
+        format=f"bestvideo[height<={h}][ext=mp4]/bestvideo[height<={h}]"
+               f"/best[height<={h}]/best",
+    )
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
 

@@ -8,7 +8,8 @@ license = { text = "MIT" }
 dependencies = [
     "mcp>=2.3,<3",
     "youtube-transcript-api>=1.0",
-    "yt-dlp>=2024.1",
+    # [default] pulls in yt-dlp-ejs, which YouTube extraction needs since 2025.11
+    "yt-dlp[default]>=2025.11.12",
 ]
 
 [project.optional-dependencies]
@@ -30,3 +31,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/youtube_listen_mcp"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
